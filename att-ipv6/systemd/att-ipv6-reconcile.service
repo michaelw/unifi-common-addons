@@ -6,6 +6,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
+Environment=ATT_IPV6_DIAGNOSTICS=1
 ExecStart=/data/att-ipv6/att-ipv6 apply
 ProtectSystem=strict
 ProtectHome=true

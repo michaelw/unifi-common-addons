@@ -125,6 +125,15 @@ green-field identity generation to replace a working DHCPv6 identity.
 
 ## Runtime behavior
 
+Integration API GETs use a five-second socket timeout and retry once after a
+half-second delay for connection/timeouts or HTTP 502/503/504. Writes, TLS
+verification failures, invalid JSON, and other HTTP errors are not retried.
+`status --json` includes `api.diagnostics` attempt counts, durations, and the
+last failure even when the retry succeeds. Set `ATT_IPV6_DIAGNOSTICS=1` for
+per-attempt records on standard error; the reconciliation and watchdog services
+enable these records. They omit API keys, response bodies and resource IDs.
+
+
 `att-ipv6 acquire` loads `config.json`, records the configured acquisition
 contract, and replaces itself with the foreground client. The hook reads the
 same config and writes atomic observations only to

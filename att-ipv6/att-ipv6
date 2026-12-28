@@ -358,6 +358,15 @@ def _command_json(
         raise ReconcileError(f"command returned invalid JSON ({args[0]})") from exc
 
 
+def _api_diagnostic(record):
+    if os.environ.get("ATT_IPV6_DIAGNOSTICS") != "1":
+        return
+    try:
+        print("att_ipv6_api " + json.dumps(record, sort_keys=True), file=sys.stderr, flush=True)
+    except OSError:
+        pass  # A closed diagnostic stream must not break API operations.
+
+
 class ApiClient:
     """Minimal Integration API client with a narrow loopback TLS exception."""
 
@@ -368,6 +377,9 @@ class ApiClient:
         *,
         timeout: int = 15,
         opener: Callable[..., Any] = urlopen,
+        sleep: Callable[[float], Any] = time.sleep,
+        now: Callable[[], float] = time.monotonic,
+        diagnostic: Callable[[dict[str, Any]], Any] = _api_diagnostic,
     ) -> None:
         self.endpoint = (endpoint or DEFAULT_API_ENDPOINT).rstrip("/")
         self.verify_tls = endpoint is not None or self.endpoint != DEFAULT_API_ENDPOINT
@@ -375,6 +387,20 @@ class ApiClient:
         _require(bool(self.api_key), "Integration API key is empty")
         self.timeout = int(timeout)
         self._opener = opener
+        self._sleep = sleep
+        self._now = now
+        self._diagnostic = diagnostic
+        self.diagnostics = {"attempts": 0, "retries": 0, "elapsed_ms": 0}
+
+    def _record_attempt(self, record, started):
+        record["elapsed_ms"] = round((self._now() - started) * 1000)
+        self.diagnostics["attempts"] += 1
+        self.diagnostics["retries"] += record["attempt"] > 1
+        self.diagnostics["elapsed_ms"] += record["elapsed_ms"]
+        self.diagnostics["last_attempt"] = record
+        if record["outcome"] != "ok":
+            self.diagnostics["last_failure"] = record
+        self._diagnostic(record)
 
     def request(
         self,
@@ -394,19 +420,48 @@ class ApiClient:
             headers={"Accept": "application/json", "Content-Type": "application/json", "X-API-Key": self.api_key},
         )
         context = None if self.verify_tls else ssl._create_unverified_context()  # noqa: SLF001
-        try:
-            response = self._opener(request, timeout=self.timeout, context=context)
-            payload = response.read()
-        except HTTPError as exc:
-            raise ReconcileError(f"UniFi API {method} {path} returned HTTP {exc.code}") from exc
-        except (URLError, OSError) as exc:
-            raise ReconcileError(f"UniFi API {method} {path} failed: {exc}") from exc
-        if not payload:
-            return None
-        try:
-            return json.loads(payload)
-        except json.JSONDecodeError as exc:
-            raise ReconcileError("UniFi API returned invalid JSON") from exc
+        parts = path.strip("/").split("/")
+        resource = "sites" if parts == ["sites"] else (
+            "network_list" if len(parts) == 3 and parts[2] == "networks" else
+            "network_detail" if len(parts) == 4 and parts[2] == "networks" else "other")
+        for attempt in range(2):
+            started = self._now()
+            timeout = min(self.timeout, 5) if method.upper() == "GET" else self.timeout
+            record = {"method": method.upper(), "resource": resource, "attempt": attempt + 1,
+                      "timeout_seconds": timeout, "stage": "response"}
+            try:
+                response = self._opener(request, timeout=timeout, context=context)
+                try:
+                    record["stage"] = "body"
+                    payload = response.read()
+                finally:
+                    response.close()
+                record["stage"] = "json"
+                value = json.loads(payload) if payload else None
+                record["outcome"] = "ok"
+                self._record_attempt(record, started)
+                return value
+            except HTTPError as exc:
+                retryable = exc.code in (502, 503, 504)
+                error = f"UniFi API {method} {path} returned HTTP {exc.code}"
+                record.update(outcome="http_error", http_status=exc.code)
+                exc.close()
+            except (URLError, OSError) as exc:
+                cause = exc.reason if isinstance(exc, URLError) else exc
+                retryable = isinstance(cause, (TimeoutError, ConnectionError))
+                error = f"UniFi API {method} {path} failed: {exc}"
+                record["outcome"] = ("timeout" if isinstance(cause, TimeoutError) else
+                                     "tls_error" if isinstance(cause, ssl.SSLError) else "connection_error")
+            except json.JSONDecodeError:
+                retryable = False
+                error = "UniFi API returned invalid JSON"
+                record["outcome"] = "invalid_json"
+            retry = method.upper() == "GET" and attempt == 0 and retryable
+            record["retry_delay_seconds"] = 0.5 if retry else 0
+            self._record_attempt(record, started)
+            if not retry:
+                raise ReconcileError(error)
+            self._sleep(0.5)
 
     def paged(self, path: str) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
@@ -1007,6 +1062,7 @@ class Reconciler:
         except ReconcileError as exc:
             result["acquisition"]["error"] = str(exc)
             return result
+        api = None
         try:
             api = self._api(config)
             site_id, networks = collect_networks(api, config["site"])
@@ -1030,6 +1086,9 @@ class Reconciler:
             )
         except ReconcileError as exc:
             result["api"]["error"] = str(exc)
+        finally:
+            if api is not None:
+                result["api"]["diagnostics"] = getattr(api, "diagnostics", {})
         return result
 
     def apply(self) -> dict[str, Any]:

@@ -5,6 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+Environment=ATT_IPV6_DIAGNOSTICS=1
 TimeoutStartSec=infinity
 ExecStart=/data/att-ipv6/att-ipv6 watchdog
 ProtectSystem=strict
