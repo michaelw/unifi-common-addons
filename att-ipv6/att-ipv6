@@ -696,6 +696,23 @@ def write_order(
     return order
 
 
+def observed_assignments(config, leases, addresses):
+    """Match verified leases to live bridge addresses, without guessing policy."""
+    result = {}
+    claimed = set()
+    for delegation in config["delegations"]:
+        matches = [lease for lease in leases.values() if any(
+            interface.get("ifname") == delegation["bridge"]
+            and address.get("family") == "inet6" and address.get("prefixlen") == 64
+            and address.get("local") == str(_ipv6_network(lease["prefix"], "lease").network_address + 1)
+            for interface in addresses for address in interface.get("addr_info", []))]
+        _require(len(matches) == 1, f"bridge {delegation['bridge']!r} has no unique delegated gateway address")
+        _require(matches[0]["prefix"] not in claimed, "delegated gateway prefix appears on multiple bridges")
+        result[delegation["id"]] = matches[0]
+        claimed.add(matches[0]["prefix"])
+    return result
+
+
 def static_network_status(
     addresses: list[dict[str, Any]],
     routes: list[dict[str, Any]],
@@ -1007,6 +1024,15 @@ class Reconciler:
         except ReconcileError as exc:
             result["acquisition"]["error"] = str(exc)
             return result
+        # Observe actual forwarding independently of controller availability.
+        try:
+            addresses, routes = self._network_state()
+            observed = observed_assignments(config, leases, addresses)
+            result["network"] = self._combined_network_status(config, addresses, routes, observed)
+            result["network"]["assignments"] = observed
+            result["network"]["forwarding_ok"] = result["network"]["ok"]
+        except ReconcileError as exc:
+            result["network"].update(forwarding_ok=False, error=str(exc))
         try:
             api = self._api(config)
             site_id, networks = collect_networks(api, config["site"])
@@ -1025,9 +1051,9 @@ class Reconciler:
                 },
             }
             addresses, routes = self._network_state()
-            result["network"] = self._combined_network_status(
+            result["network"].update(self._combined_network_status(
                 config, addresses, routes, assignments
-            )
+            ))
         except ReconcileError as exc:
             result["api"]["error"] = str(exc)
         return result
@@ -1506,13 +1532,13 @@ class Watchdog:
         status = self.observer.status()
         acquisition_ok = status.get("acquisition", {}).get("ok") is True
         wan_ok = status.get("network", {}).get("wan", {}).get("ok") is True
-        healthy = all((status.get("client", {}).get("active") is True,
-                       acquisition_ok, wan_ok, status.get("api", {}).get("ok") is True,
-                       all(item.get("desired") is True for item in status.get("api", {}).get("networks", {}).values()),
-                       status.get("network", {}).get("ok") is True))
+        network_ok = all((status.get("client", {}).get("active") is True,
+                          acquisition_ok, wan_ok, status.get("network", {}).get("forwarding_ok", status.get("network", {}).get("ok")) is True))
+        configuration_ok = (status.get("api", {}).get("ok") is True and
+                            all(item.get("desired") is True for item in status.get("api", {}).get("networks", {}).values()))
         probes = {}
-        if healthy and config["probe_targets"]:
-            assignments = status["acquisition"]["assignments"]
+        if network_ok and config["probe_targets"]:
+            assignments = status["network"].get("assignments", status["acquisition"]["assignments"])
             for delegation in config["delegations"]:
                 prefix = ipaddress.ip_network(assignments[delegation["id"]]["prefix"])
                 source = str(prefix.network_address + 1)
@@ -1526,7 +1552,8 @@ class Watchdog:
                     if success:
                         probes[delegation["id"]] = True
                         break
-            healthy = all(probes.values())
+        connectivity = all(probes.values()) if probes else None
+        healthy = network_ok and configuration_ok and connectivity is not False
         if not status.get("client", {}).get("active"):
             reason = "client_inactive"
         elif not acquisition_ok:
@@ -1537,7 +1564,7 @@ class Watchdog:
             reason = "connectivity_failed"
         else:
             reason = "configuration_unhealthy"
-        return healthy, reason, probes
+        return healthy, reason, probes, connectivity
 
     def _save(self, config, state):
         atomic_write(config["watchdog_path"], json.dumps(state, sort_keys=True, indent=2).encode() + b"\n")
@@ -1571,8 +1598,9 @@ class Watchdog:
             state = {**{key: state[key] for key in ("attempts", "last_attempt_at", "next_attempt_at") if key in state},
                      "schema": 1, "config_digest": digest, "phase": "healthy"}
         state.setdefault("attempts", 0)
-        healthy, reason, probes = self._observe(config)
-        state.update({"checked_at": now, "healthy": healthy, "probes": probes})
+        healthy, reason, probes, connectivity = self._observe(config)
+        state.update({"checked_at": now, "healthy": healthy, "probes": probes,
+                      "connectivity_healthy": connectivity})
         if healthy:
             state.pop("opened_at", None)
             state.pop("reason", None)
@@ -1580,7 +1608,8 @@ class Watchdog:
             state["phase"] = "healthy"
             if now - state["healthy_since"] >= 600:
                 state = {"schema": 1, "config_digest": digest, "phase": "healthy",
-                         "healthy": True, "attempts": 0, "checked_at": now, "healthy_since": state["healthy_since"], "probes": probes}
+                         "healthy": True, "attempts": 0, "checked_at": now, "healthy_since": state["healthy_since"], "probes": probes,
+                         "connectivity_healthy": connectivity}
             return self._save(config, state)
 
         state.pop("healthy_since", None)

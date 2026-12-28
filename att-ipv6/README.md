@@ -125,6 +125,20 @@ green-field identity generation to replace a working DHCPv6 identity.
 
 ## Runtime behavior
 
+Forwarding observations use current bridge addresses and routes matched to
+validated delegated leases, even when the Integration API is unavailable.
+Ambiguous or missing bridge assignments fail closed; they are not guessed from
+IAID order. `network.forwarding_ok` and `network.assignments` describe these
+observations. API reconciliation still uses the existing prefix-preserving
+mapping and prefix hints. `acquisition.assignments` keeps its existing meaning:
+it is populated only after the controller networks are resolved.
+
+Optional LAN probes continue during API failures. The watchdog stores their
+result as `connectivity_healthy` (`null` when no probe ran), while overall health
+still requires API configuration health. An API failure alone does not restart
+the DHCPv6 client; real probe failures retain the existing debounce and cooldown.
+
+
 `att-ipv6 acquire` loads `config.json`, records the configured acquisition
 contract, and replaces itself with the foreground client. The hook reads the
 same config and writes atomic observations only to
